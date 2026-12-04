@@ -14,28 +14,59 @@ PRISM provides an Information Optimization Layer (IOL) that sits between retriev
 1. Install core dependencies:
 
 ```powershell
-py -m pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
 
-2. Run the smoke test (no external API keys required):
+2. Run the offline optimizer smoke test. It uses NumPy and deterministic embeddings.
 
 ```powershell
-py smoke_test.py
+python smoke_test.py
 ```
 
-3. Run the pipeline demo (uses the embedding model and Chroma):
+3. Index a UTF-8 text file and ask a question from the same working directory.
 
 ```powershell
-py pipeline.py
+'PRISM retrieves and compresses relevant passages before answering a question.' | Set-Content -Encoding UTF8 sample.txt
+python prism_cli.py --offline ingest --text sample.txt
+python prism_cli.py --offline query "What does PRISM do?"
 ```
 
-Notes:
-- On Windows use `py` to ensure the correct Python launcher is used. On POSIX systems use `python3`.
-- If you plan to call a real LLM consumer, see the Consumer section below.
+The CLI also accepts repeatable `--pdf` and `--url` options. The default Chroma index is stored in `.chroma`. Offline mode uses lexical matching in the dedicated local `prism-lexical` collection and returns optimized context. Use `--offline` for both commands. To use semantic embeddings, run both commands without `--offline`. The first semantic run may download the embedding model. To generate an answer with Claude, install Anthropic and set the API key as described below.
+
+Run `python pipeline.py` for the live Wikipedia demo. On systems where Python is available as `python3` or `py`, use that command in place of `python`.
+
+## Local PDF upload API
+
+```python
+import prism
+
+receipt = prism.add_file("report.pdf")
+evidence = prism.prepare("Which figures apply to the audit?")
+```
+
+The API creates and reopens an SQLite index in `.prism` in the working directory. Set `PRISM_DIR` to choose a different local storage directory. An upload can also supply bytes or a binary stream with `filename="report.pdf"`. Results include the source name and one-based page number, and detected table rows include their original cells and page coordinates. The receipt lists pages with no extractable text and pages containing images. This path uses the native PDF text layer and ruled tables. OCR and image analysis are upcoming milestones. The upload API and the Chroma-backed CLI currently maintain separate indexes.
+
+## Web crawling
+
+Index a site from a seed URL using a bounded same-origin crawl. The crawler checks `robots.txt` and applies page, depth, response size, and time limits. Use the final URL of the site you want to crawl.
+
+```powershell
+python prism_cli.py --offline ingest --crawl https://example.com/ --max-pages 10 --max-depth 1
+```
+
+## Model API integration
+
+Keep retrieval local with `--offline` and explicitly choose where to send the prepared evidence and original question. A local endpoint requires no API key. For an authenticated endpoint, set `PRISM_API_KEY` in the environment.
+
+```powershell
+python prism_cli.py --offline query "What does PRISM do?" --api-base-url http://localhost:11434/v1 --api-model YOUR_MODEL
+```
+
+The endpoint must implement Chat Completions. PRISM submits the original question as its own message and does not request provider web or file tools. For development, run `python -m pytest -q`.
 
 ## Configuration
 
-All runtime settings live in `config.py` via two dataclasses: `IOLConfig` and `PipelineConfig`.
+The CLI and Chroma pipeline read settings from two dataclasses in `config.py`: `IOLConfig` and `PipelineConfig`.
 
 - `IOLConfig` (important fields):
     - `near_dedup_threshold` (float, default 0.92): cosine similarity ceiling for removing semantically duplicate sentences. Lower → more aggressive dedup.
@@ -102,9 +133,7 @@ The project separates core IOL code from consumer-specific dependencies. If you 
 Install consumer deps (if provided):
 
 ```powershell
-py -m pip install -r requirements.txt
-# If there is a separate consumer requirements file, install it too (example):
-# py -m pip install -r requirements-consumer-anthropic.txt
+python -m pip install anthropic
 ```
 
 Set the API key (PowerShell):
@@ -119,7 +148,7 @@ Or (cmd.exe):
 setx ANTHROPIC_API_KEY "sk-..."
 ```
 
-Then run `py pipeline.py` to exercise the full pipeline including the consumer.
+Queries through `prism_cli.py` or `pipeline.py` use the consumer when the SDK and API key are available.
 
 ## Sources and retrieval
 

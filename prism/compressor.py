@@ -33,7 +33,7 @@ class MMRCompressor:
         query_embedding: np.ndarray,
         token_budget: int = 2000,
     ) -> List[str]:
-        if not sentences:
+        if not sentences or token_budget <= 0:
             return []
 
         # Pre-compute relevance of each sentence to the query embedding
@@ -42,12 +42,16 @@ class MMRCompressor:
         selected: List[str] = []
         selected_embs: List[np.ndarray] = []
         remaining = list(range(len(sentences)))
-        token_count = 0
+        context_length = 0
 
         while remaining:
             best_idx, best_score = None, -float("inf")
 
+            separator_length = 1 if selected else 0
             for i in remaining:
+                candidate_length = context_length + separator_length + len(sentences[i])
+                if candidate_length // 4 > token_budget:
+                    continue
                 rel = relevance[i]
                 max_sim = (
                     max(self._cos(embeddings[i], s) for s in selected_embs)
@@ -63,14 +67,9 @@ class MMRCompressor:
             if best_idx is None:
                 break
 
-            # approximate token count (1 token ≈ 4 characters)
-            sentence_tokens = len(sentences[best_idx]) // 4
-            if token_count + sentence_tokens > token_budget:
-                break
-
             selected.append(sentences[best_idx])
             selected_embs.append(embeddings[best_idx])
-            token_count += sentence_tokens
+            context_length += separator_length + len(sentences[best_idx])
             remaining.remove(best_idx)
 
         return selected

@@ -30,15 +30,13 @@ Note: PRISM Pipeline documentation.
 
 # Comments in this file are for maintainers.
 
-from sentence_transformers import SentenceTransformer
+import os
+from pathlib import Path
 
 from sources import WebSource, PDFSource, DBSource
 from retrieval import VectorStore
 from prism import InformationOptimizationLayer
-try:
-    from consumer import LLMConsumer
-except Exception:
-    LLMConsumer = None
+from consumer import LLMConsumer
 from config import PipelineConfig
 
 
@@ -48,11 +46,17 @@ class IOLPipeline:
     
     """
 
-    def __init__(self, config: PipelineConfig = None):
+    def __init__(
+        self, config: PipelineConfig = None, *, embedding_model=None, use_consumer: bool = True, consumer=None
+    ):
         self.config = config or PipelineConfig()
 
-        print("[Pipeline] Loading embedding model...")
-        self.embed_model = SentenceTransformer(self.config.embedding_model)
+        if embedding_model is None:
+            from sentence_transformers import SentenceTransformer
+
+            print("[Pipeline] Loading embedding model...")
+            embedding_model = SentenceTransformer(self.config.embedding_model)
+        self.embed_model = embedding_model
 
         self.vectorstore = VectorStore(
             self.config.chroma_collection,
@@ -67,17 +71,36 @@ class IOLPipeline:
             chroma_ssl=self.config.chroma_ssl,
         )
         self.iol         = InformationOptimizationLayer(self.config.iol, self.embed_model)
-        self.consumer    = LLMConsumer() if LLMConsumer is not None else None
+        self.consumer = consumer
+        if use_consumer and consumer is None and os.getenv("ANTHROPIC_API_KEY"):
+            try:
+                self.consumer = LLMConsumer()
+            except ModuleNotFoundError as exc:
+                if exc.name != "anthropic":
+                    raise
 
         self.web_source = WebSource()
         self.pdf_source = PDFSource()
 
     # Ingestion methods (web, pdf, db)
 
+    def ingest_text_files(self, paths: list[Path]):
+        documents = (
+            {"source": str(path.resolve()), "source_type": "text", "content": path.read_text(encoding="utf-8-sig")}
+            for path in paths
+        )
+        self.vectorstore.add_documents(documents)
+        print(f"[Pipeline] Text: ingested {len(paths)} files.")
+
     def ingest_web(self, urls: list[str]):
-        docs = self.web_source.fetch_many(urls)
-        self.vectorstore.add_documents(docs)
-        print(f"[Pipeline] Web: ingested {len(docs)}/{len(urls)} pages.")
+        count = self.vectorstore.add_documents(self.web_source.iter_documents(urls))
+        print(f"[Pipeline] Web: indexed {count} chunks from {len(urls)} supplied URLs.")
+
+    def ingest_crawl(self, url: str, *, max_pages: int = 10, max_depth: int = 1):
+        count = self.vectorstore.add_documents(
+            self.web_source.crawl(url, max_pages=max_pages, max_depth=max_depth)
+        )
+        print(f"[Pipeline] Crawl: indexed {count} chunks.")
 
     def ingest_pdfs(self, paths: list[str]):
         docs = self.pdf_source.fetch_many(paths)

@@ -1,11 +1,10 @@
-import re
-from typing import List, Dict, Any
+from __future__ import annotations
 
-import numpy as np
-try:
+import re
+from typing import List, Dict, Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
-except Exception:  # pragma: no cover - allow running without the package for smoke tests
-    SentenceTransformer = object
 
 from config import IOLConfig, CONSUMER_BUDGETS
 from .deduplicator import Deduplicator
@@ -41,7 +40,9 @@ class InformationOptimizationLayer:
         self.config = config
         self.model  = embedding_model
 
-        self.noise_filter  = NoiseFilter(min_length=config.min_sentence_length)
+        self.noise_filter = NoiseFilter(
+            min_length=config.min_sentence_length, remove_boilerplate=config.remove_boilerplate
+        )
         self.deduplicator  = Deduplicator(near_dup_threshold=config.near_dedup_threshold)
         self.compressor    = MMRCompressor(mmr_lambda=config.mmr_lambda)
         self.contradiction = ContradictionDetector()
@@ -82,10 +83,10 @@ class InformationOptimizationLayer:
         noise_removed = len(raw) - len(filtered)
 
         # Step 3 — exact deduplication based on normalized-hash
-        deduped = self.deduplicator.exact_dedup(filtered)
+        deduped = self.deduplicator.exact_dedup(filtered) if self.config.exact_dedup else filtered
 
         if not deduped:
-            return self._empty(input_tokens)
+            return self._empty(input_tokens, sentences_in=len(raw), noise_removed=noise_removed)
 
         # Step 4 — compute sentence embeddings
         embeddings     = self.model.encode(deduped,  convert_to_numpy=True, show_progress_bar=False)
@@ -93,7 +94,7 @@ class InformationOptimizationLayer:
 
         # Step 5 — remove near-duplicates using cosine similarity
         near_deduped, near_embs = self.deduplicator.near_dedup(deduped, embeddings)
-        dupes_removed = len(deduped) - len(near_deduped)
+        dupes_removed = len(filtered) - len(near_deduped)
 
         # Step 6 — detect conflicting numeric claims
         if self.config.detect_contradictions:
@@ -140,20 +141,20 @@ class InformationOptimizationLayer:
         return sum(len(s) // 4 for s in sentences)
 
     def _budget(self) -> int:
-        if self.config.target_token_budget:
+        if self.config.target_token_budget is not None:
             return self.config.target_token_budget
         return CONSUMER_BUDGETS.get(self.config.consumer_type, 2000)
 
-    def _empty(self, input_tokens: int) -> Dict[str, Any]:
+    def _empty(self, input_tokens: int, sentences_in: int = 0, noise_removed: int = 0) -> Dict[str, Any]:
         return {
             "optimized_context": "",
             "metadata": {
                 "input_tokens":       input_tokens,
                 "output_tokens":      0,
                 "compression_ratio":  0,
-                "sentences_in":       0,
+                "sentences_in":       sentences_in,
                 "sentences_out":      0,
-                "noise_removed":      0,
+                "noise_removed":      noise_removed,
                 "duplicates_removed": 0,
                 "conflicts_detected": 0,
             },

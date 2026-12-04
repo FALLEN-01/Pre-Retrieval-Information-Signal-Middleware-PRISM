@@ -1,0 +1,19 @@
+name: PRISM tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install pytest reportlab numpy scikit-learn chromadb pdfplumber sqlalchemy requests "trafilatura>=2.0" "protego>=0.6.2"
+      - name: Run tests
+        run: python -m pytest -q

@@ -1,8 +1,13 @@
+from __future__ import annotations
+
+from itertools import islice
 from pathlib import Path
-from typing import List, Dict, Any, Optional
-import numpy as np
+from typing import Iterable, List, Dict, Any, Optional, TYPE_CHECKING
+
 import chromadb
-from sentence_transformers import SentenceTransformer
+
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
 
 
 class VectorStore:
@@ -47,40 +52,44 @@ class VectorStore:
 
     # Ingestion helpers for indexing documents
 
-    def add_documents(self, documents: List[Dict[str, Any]]):
-        texts, ids, metadatas = [], [], []
+    def add_documents(self, documents: Iterable[Dict[str, Any]], *, batch_size: int = 32) -> int:
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        chunks = self._iter_chunks(documents)
+        count = 0
+        while batch := list(islice(chunks, batch_size)):
+            texts, ids, metadata = zip(*batch)
+            embedding_texts = [
+                f"{meta['title']}\n{text}" if "title" in meta else text
+                for text, meta in zip(texts, metadata)
+            ]
+            embeddings = self.model.encode(embedding_texts, convert_to_numpy=True, show_progress_bar=False)
+            self.collection.add(
+                documents=list(texts), embeddings=embeddings.tolist(), ids=list(ids), metadatas=list(metadata)
+            )
+            count += len(batch)
+        if count:
+            print(f"[VectorStore] Indexed {count} chunks.")
+        return count
 
+    def _iter_chunks(self, documents):
         for doc in documents:
-            chunks = self._chunk(doc["content"])
-            source_doc_id = doc.get("source_doc_id", doc["source"])
-            for i, chunk in enumerate(chunks):
-                doc_id = f"{doc['source']}__chunk_{i}"
-                texts.append(chunk)
-                ids.append(doc_id)
-                metadatas.append({
-                    "source": doc["source"],
-                    "source_type": doc["source_type"],
-                    "source_doc_id": source_doc_id,
-                    "chunk_index": i,
-                })
-
-        if not texts:
-            return
-
-        embeddings = self.model.encode(texts, convert_to_numpy=True, show_progress_bar=False)
-        self.collection.add(
-            documents=texts,
-            embeddings=embeddings.tolist(),
-            ids=ids,
-            metadatas=metadatas,
-        )
-        print(f"[VectorStore] Indexed {len(texts)} chunks.")
+            source = doc["source"]
+            provenance = {
+                "source": source,
+                "source_type": doc["source_type"],
+                "source_doc_id": doc.get("source_doc_id", source),
+            }
+            if doc.get("title"):
+                provenance["title"] = doc["title"]
+            for i, chunk in enumerate(self._chunk(doc["content"])):
+                yield chunk, f"{source}__chunk_{i}", {**provenance, "chunk_index": i}
 
     # Retrieval helpers for querying the vector index
 
     def retrieve(self, query: str, top_k: int = 10) -> List[Dict[str, Any]]:
         count = self.collection.count()
-        if count == 0:
+        if count == 0 or top_k <= 0:
             return []
 
         query_emb = self.model.encode([query], convert_to_numpy=True)
@@ -101,11 +110,8 @@ class VectorStore:
 
     # Helper utilities
 
-    def _chunk(self, text: str, chunk_size: int = 300, overlap: int = 50) -> List[str]:
-        """Sliding-window word chunking."""
+    def _chunk(self, text: str, chunk_size: int = 300, overlap: int = 50):
+        """Yield chunks in the same order as existing indexes."""
         words = text.split()
-        chunks, i = [], 0
-        while i < len(words):
-            chunks.append(" ".join(words[i : i + chunk_size]))
-            i += chunk_size - overlap
-        return chunks
+        for i in range(0, len(words), chunk_size - overlap):
+            yield " ".join(words[i : i + chunk_size])

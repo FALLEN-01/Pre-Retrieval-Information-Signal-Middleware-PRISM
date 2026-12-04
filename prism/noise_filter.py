@@ -1,6 +1,5 @@
 import re
 from typing import List
-from typing import List
 
 # Regex patterns that indicate low-value or boilerplate content
 _NOISE_PATTERNS = [
@@ -20,9 +19,9 @@ class NoiseFilter:
     This is the same noise filtering used by PRISM's IOL.
     """
     
-    def __init__(self, min_length: int = 20):
+    def __init__(self, min_length: int = 20, remove_boilerplate: bool = True):
         self.min_length = min_length
-        self._patterns = [re.compile(p, re.IGNORECASE) for p in _NOISE_PATTERNS]
+        self._patterns = [re.compile(p, re.IGNORECASE) for p in _NOISE_PATTERNS] if remove_boilerplate else []
 
     def is_noise(self, sentence: str) -> bool:
         s = sentence.strip()

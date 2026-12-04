@@ -1,7 +1,8 @@
 #anthropic>=0.40.0
 sentence-transformers>=2.7.0
 chromadb>=0.5.0
-trafilatura>=1.9.0
+trafilatura>=2.0
+protego>=0.6.2
 pdfplumber>=0.11.0
 scikit-learn>=1.5.0
 numpy>=1.26.0
