@@ -44,7 +44,34 @@ receipt = prism.add_file("report.pdf")
 evidence = prism.prepare("Which figures apply to the audit?")
 ```
 
-The API creates and reopens an SQLite index in `.prism` in the working directory. Set `PRISM_DIR` to choose a different local storage directory. An upload can also supply bytes or a binary stream with `filename="report.pdf"`. Results include the source name and one-based page number, and detected table rows include their original cells and page coordinates. The receipt lists pages with no extractable text and pages containing images. This path uses the native PDF text layer and ruled tables. OCR and image analysis are upcoming milestones. The upload API and the Chroma-backed CLI currently maintain separate indexes.
+The API creates and reopens an SQLite index in `.prism` in the working directory. Set `PRISM_DIR` to choose a different local storage directory. An upload can also supply bytes or a binary stream with `filename="report.pdf"`. Results include the source name and one-based page number, and detected table rows include their original cells and page coordinates. The receipt lists pages with no extractable native text and pages containing images. This path uses the native PDF text layer and ruled tables. Image understanding beyond text recognition is an upcoming milestone. The upload API and the Chroma-backed CLI currently maintain separate indexes.
+
+### Optional local OCR
+
+Install the local engine with `python -m pip install -r requirements-ocr.txt` and place the [Tesseract language data](https://github.com/tesseract-ocr/tessdata_fast) in `.prism/tessdata`, or set `PRISM_TESSDATA_DIR` to the folder containing the data. The default language is English (`eng`). Set `PRISM_OCR_LANG` to select other installed language codes.
+
+When the engine and data are available, `prism.add_file(...)` attempts OCR on image-bearing pages without native text. It processes one page at a time, with a 20-second worker timeout and a capped raster size. Evidence includes page coordinates and the OCR engine confidence score. The receipt lists recovered pages in `ocr_pages` and incomplete pages in `ocr_issues`. Re-uploading the same file retries the incomplete pages. Set `PRISM_OCR=off` to disable recognition.
+
+Image-only pages can be corrected by 90°, 180°, or 270° before OCR. Put `osd.traineddata` alongside the recognition language data to enable Tesseract’s orientation hint. PRISM can also try a bounded set of alternate orientations when the initial read is weak. The receipt records accepted corrections in `scan_rotations`. Text and table coordinates stay relative to the original page. These corrections also apply to eligible embedded image crops. PRISM also checks image-only pages for slight tilt and can apply corrections up to 6° when alignment improves clearly. The receipt records applied corrections in `scan_skews`. Text and table results include the enclosing bounds on the source page.
+
+A separate bounded worker attempts table recovery on the same scanned pages. PRISM supports straight ruled grids and borderless tables with clear headers, aligned columns, and repeated numeric values. Borderless rows carry `table_layout="borderless"`. If a probable numeric table has ambiguous column boundaries, the receipt reports the gap and page OCR stays searchable. The index stores rows with original cell coordinates, detected horizontal spans, and per-cell recognition status and confidence. A blank cell is separate from a merged slot or an unreadable cell. The receipt exposes `scan_table_counts` and `scan_table_issues`. Page OCR remains available if the table worker times out or encounters an unsupported layout. A zero count means the worker found no supported grid.
+
+### Images on pages with native text
+
+PRISM also looks for text inside eligible embedded images on mixed pages. It OCRs up to six image regions per page in one bounded worker and keeps native text available. Image-derived hits include `kind="ocr_image_text"`, the applied rotation and tilt correction, and line coordinates in the original page. The region receipt also preserves the original image bounds.
+
+The upload receipt lists the considered crops in `mixed_image_regions`. It reports skipped small regions, large regions with substantial native text overlays, budget exclusions, failures, and crops with no recognized text. Crops deferred when a page runs out of processing time remain eligible on re-upload. Re-uploading a PDF from an older index can add this evidence without changing native evidence IDs. This pass reads text in images and does not reconstruct tables within those crops.
+
+### Compact table evidence
+
+Table hits from `prism.prepare(...)` include a `table_id` and the original one-based row number. Use `prism.get_table(table_id)` for all extracted rows, cell coordinates, and recognised page notes. Use `prism.prepare_table(table_id, rows=..., columns=...)` for a compact excerpt.
+
+```python
+hit = next(item for item in prism.prepare("What is the Apply grade?") if "table_id" in item)
+context = prism.prepare_table(hit["table_id"], rows=[hit["row"]])
+```
+
+Simple numeric table excerpts keep the first extracted row and row labels, print headings once, and use delimited fields for the selected cells. Empty fields stay blank. Unreadable and unresolved cells are marked. For merged or uncertain layouts, PRISM returns the broader extracted table. The excerpt retains explicitly marked single-line notes from the source page. It labels results from an older row-only index as potentially incomplete.
 
 ## Web crawling
 

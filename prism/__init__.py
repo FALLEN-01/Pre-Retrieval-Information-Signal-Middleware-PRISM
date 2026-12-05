@@ -1,8 +1,8 @@
 """Local document ingestion and evidence retrieval."""
 
-from .local import add_file, prepare
+from .local import add_file, get_table, prepare, prepare_context, prepare_table
 
-__all__ = ["InformationOptimizationLayer", "add_file", "prepare"]
+__all__ = ["InformationOptimizationLayer", "add_file", "get_table", "prepare", "prepare_context", "prepare_table"]
 
 
 def __getattr__(name):

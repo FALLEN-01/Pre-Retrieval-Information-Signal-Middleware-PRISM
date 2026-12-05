@@ -15,5 +15,14 @@ jobs:
           python-version: "3.12"
       - name: Install test dependencies
         run: python -m pip install pytest reportlab numpy scikit-learn chromadb pdfplumber sqlalchemy requests "trafilatura>=2.0" "protego>=0.6.2"
+      - name: Install local OCR test assets
+        run: |
+          python -m pip install -r requirements-ocr.txt
+          mkdir -p "$RUNNER_TEMP/tessdata"
+          curl -fsSL https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/eng.traineddata -o "$RUNNER_TEMP/tessdata/eng.traineddata"
+          echo "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2  $RUNNER_TEMP/tessdata/eng.traineddata" | sha256sum -c -
+          curl -fsSL https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/osd.traineddata -o "$RUNNER_TEMP/tessdata/osd.traineddata"
+          echo "9cf5d576fcc475644f11265841e5ca839001e7e6f38ff7f7aacf46d15a96b00ff  $RUNNER_TEMP/tessdata/osd.traineddata" | sha256sum -c -
+          echo "PRISM_TESSDATA_DIR=$RUNNER_TEMP/tessdata" >> "$GITHUB_ENV"
       - name: Run tests
         run: python -m pytest -q
