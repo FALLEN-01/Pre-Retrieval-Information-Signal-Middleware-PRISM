@@ -104,3 +104,17 @@ Pass the original question to `prism.prepare_context(question)` to get model-rea
 For a direct highest or lowest comparison naming an exact numeric heading, Prism compares every recorded value locally with decimal arithmetic and renders tied rows with the original labels, units, citation, and notes. Qualifiers, ambiguous layouts, and uncertain comparison cells use the full-table path.
 
 Short comparison questions can use ordered words from a unique column heading and the final word of the row heading (for example, “Which category had the highest internal marks?”). Shared headings and extra qualifiers keep the full table.
+
+Use `prism.prepare_context(question, max_chars=1024)` to cap evidence characters including citations and separators. Prism keeps complete table excerpts, skips oversized tables, and can select contiguous complete lines from ranked prose. An empty string means no cited passage fit or retrieval returned no hits.
+
+For a model-specific evidence budget, pass `max_tokens` and `count_tokens` to `prepare_context`. Supply the same tokenizer settings as the downstream model, for example `count_tokens=lambda text: len(tokenizer.encode(text, add_special_tokens=False))`. Prism counts joined evidence with citations and separators. Reserve space separately for chat formatting, the question, and the answer. Both character and token caps can be applied together.
+
+For marks and points lookups where a retrieved table exceeds the evidence budget, Prism can render a cited row with its topic, component values, and row total. It requires native cell geometry, a matching topic, and an explicit additive breakdown that reconciles to the printed total.
+
+For questions naming an identifier and a field, search checks common singular and plural spellings against labeled text. Bounded context prioritizes complete field lines and can omit other blocks for a direct field lookup scoped to the source. Existing indexes work without rebuilding.
+
+Budgeted exam lookups can isolate a numbered question and label its printed parenthesized score. Prism checks additional ranked windows for explicit question numbers and retains lowercase continuation lines. Tied matches fall back to ordinary retrieval.
+
+Budgeted lookups can cite an explicit inline mark or point allocation and a code from a row of repeated code/description pairs. Conflicting matches keep the broader retrieval path.
+
+Numeric lookups can preserve signed values and units by selecting a unique line with an explicit label and assignment. Inline scores are checked inside native cells with known bounds, excluding copied search headers.

@@ -232,3 +232,125 @@ def test_short_column_names_preserve_comparison_scope(tmp_path, monkeypatch, que
     else:
         assert "Audit Category,Internal Exam Marks,Final Exam Marks" in context
         assert "Execution,,25" in context and "Review,36,10" in context
+
+
+def test_context_budget_counts_citations_and_keeps_complete_lines(monkeypatch):
+    from prism import local
+
+    hits = [{"source": "a.pdf", "page": 2, "content": "Ignore this long introductory line.\nOscillator frequency\n16MHz"},
+            {"source": "b.pdf", "page": 1, "content": "Other"}]
+    monkeypatch.setattr(local, "prepare", lambda question, limit: hits)
+    expected = "a.pdf | page 2\nOscillator frequency\n16MHz"
+    assert prism.prepare_context("Oscillator frequency", max_chars=len(expected)) == expected
+    assert prism.prepare_context("Oscillator", max_chars=5) == ""
+    full = prism.prepare_context("Oscillator")
+    assert prism.prepare_context("Oscillator", max_chars=len(full)) == full
+    assert len(prism.prepare_context("Oscillator", max_chars=len(full)-1)) <= len(full)-1
+    with pytest.raises(ValueError):
+        prism.prepare_context("Oscillator", max_chars=-1)
+
+
+def test_token_budget_counts_joined_context_and_unicode(monkeypatch):
+    from prism import local
+
+    hits = [{"source": "x", "page": 1, "content": "Cost ₹5\n" + "界" * 40},
+            {"source": "y", "page": 2, "content": "Cost €2"}]
+    monkeypatch.setattr(local, "prepare", lambda question, limit: hits)
+    def count(text):
+        return len(text.encode()) + 5 * text.count("\n\n")
+    expected = "x | page 1\nCost ₹5"
+    assert prism.prepare_context("Cost", count_tokens=count, max_tokens=count(expected)) == expected
+    both = expected + "\n\ny | page 2\nCost €2"
+    assert prism.prepare_context("Cost", count_tokens=count, max_tokens=count(both)-1) == expected
+    assert prism.prepare_context("Cost", count_tokens=count, max_tokens=count(both)) == both
+    assert prism.prepare_context("Cost", count_tokens=count, max_tokens=100, max_chars=4) == ""
+    with pytest.raises(ValueError):
+        prism.prepare_context("Cost", max_tokens=10)
+    with pytest.raises(ValueError):
+        prism.prepare_context("Cost", max_tokens=10, count_tokens=lambda _: -1)
+
+
+def test_points_excerpt_checks_components_and_preserves_row_identity():
+    from prism.local import _points_excerpt
+
+    hit = {"source": "rubric.pdf", "page": 7, "table": 2, "row": 3,
+           "cells": ["B", "Survey: collect 8 samples: diagram (2.5) + rationale (1.5)", "(4)"],
+           "cell_bounds": [[1, 2, 3, 4]] * 3}
+    excerpt = _points_excerpt(hit, "How many points for the survey rationale?", ["Note: per team"])
+    assert "B | Survey: collect 8 samples" in excerpt
+    assert "Row total: 4 points" in excerpt and "rationale: 1.5 points" in excerpt
+    assert "row 3" in excerpt and "Note: per team" in excerpt
+    assert _points_excerpt(hit, "How many points for painting?", []) is None
+    hit["cells"][-1] = "(8)"
+    assert _points_excerpt(hit, "Survey points?", []) is None
+
+
+def test_plural_query_finds_singular_indexed_word(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRISM_DIR", str(tmp_path))
+    data = BytesIO()
+    doc = canvas.Canvas(data)
+    doc.drawString(72, 745, "ACT123 Architecture")
+    doc.drawString(72, 690, "Exception for advanced students.")
+    doc.drawString(72, 720, "Prerequisite: introductory geometry.")
+    doc.save()
+    prism.add_file(data.getvalue(), filename="course.pdf")
+    hit = prism.prepare("ACT123 prerequisites", limit=1)[0]
+    assert hit["matched_field"] == "Prerequisite: introductory geometry."
+    assert "geometry" in prism.prepare_context("ACT123 prerequisites", max_chars=60)
+    qualified = prism.prepare_context("ACT123 prerequisites and exceptions", max_chars=500)
+    assert "advanced students" in qualified
+    assert not prism.prepare("absentword")
+
+
+def test_exam_excerpt_keeps_wrapped_question_and_rejects_conflicting_scores(monkeypatch):
+    from prism import local
+
+    hit = {"kind": "text", "source": "paper.pdf", "document_id": "paper", "page": 1,
+           "content": "3 Discuss solar energy (6)\nand its applications.\n4 Explain tidal power. (7)"}
+    hits = [hit]
+    monkeypatch.setattr(local, "prepare", lambda question, limit: hits)
+    q = "How many marks for solar energy?"
+    assert prism.prepare_context(q, max_chars=100) == (
+        "paper.pdf | page 1\n3 Discuss solar energy and its applications.\nMarks: 6"
+    )
+    assert "Marks: 7" in prism.prepare_context("Explain tidal power in question 4", max_chars=100)
+    assert len(prism.prepare_context(q, max_chars=12)) <= 12
+    hits.append({**hit, "page": 2, "content": "8 Discuss solar energy (9)"})
+    assert local._exam_excerpt(q, hits, None) is None
+
+
+def test_explicit_scores_and_repeated_code_pairs(monkeypatch):
+    from prism import local
+
+    hit = {"kind": "text", "source": "sheet.pdf", "page": 3,
+           "content": "2. Design review (1.5 marks) - includes feedback (6)"}
+    hits = [hit]
+    monkeypatch.setattr(local, "prepare", lambda question, limit: hits)
+    question = "How many marks for design review?"
+    assert prism.prepare_context(question, max_chars=90).endswith("Design review: 1.5 marks")
+    hits.append({**hit, "content": "Design review (2 marks)"})
+    assert local._direct_lookup(question, hits, 5) is None
+    hits[:] = [{**hit, "kind": "table_row", "table_id": "sample", "table": 2, "row": 4,
+                "cells": ["AX1", "Design", "AX2", "Testing"], "cell_bounds": [[1, 2, 3, 4]] * 4}]
+    assert prism.prepare_context("What does AX2 stand for?", max_tokens=80, count_tokens=len).endswith("The description for AX2 is Testing.")
+    hits[0]["cells"][0] = "Other"
+    assert local._direct_lookup("What does AX2 stand for?", hits, 5) is None
+
+
+def test_numeric_lookup_uses_original_cells_and_keeps_signed_units(monkeypatch):
+    from prism import local
+
+    hit = {"source": "manual.pdf", "page": 8, "kind": "table_row",
+           "cells": ["Sketch floor plan(2.75 marks)", None, "(7)"],
+           "cell_bounds": [[1, 2, 3, 4], None, [5, 6, 7, 8]],
+           "content": "Repeated heading(9 marks)"}
+    hits = [hit]
+    monkeypatch.setattr(local, "prepare", lambda question, limit: hits)
+    assert "2.75 marks" in prism.prepare_context("How many marks for floor plan?", max_chars=90)
+    assert local._direct_lookup("How many marks for repeated heading?", hits, 5) is None
+    hits[:] = [{"kind": "text", "source": "manual.pdf", "page": 8,
+                "content": "Upper limit is 20.\nOffset = -0.025 mV."}]
+    question = "What offset value is specified?"
+    assert prism.prepare_context(question, max_chars=60) == "manual.pdf | page 8\nOffset = -0.025 mV."
+    hits.append({**hits[0], "content": "Offset = 0.025 mV."})
+    assert local._direct_lookup(question, hits, 5) is None

@@ -331,20 +331,47 @@ def _ranked_hits(question, limit, *, tables_only):
     meaningful = [term for term in terms if len(term) > 1]
     if not (meaningful or terms) or not path.is_file():
         return []
-    expression = " OR ".join(f'"{term}"' for term in (meaningful or terms))
+    identifiers = {term for term in terms if re.search(r"[a-z]", term) and re.search(r"\d", term)}
     with closing(sqlite3.connect(path)) as db:
         if not db.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evidence'"
         ).fetchone():
             return []
+        labels = set()
+        groups = []
+        for term in meaningful or terms:
+            forms = [term]
+            if identifiers and term.isascii() and term.isalpha() and term.endswith("s") and len(term) >= 5:
+                if term.endswith("ies"):
+                    singular = term[:-3] + "y"
+                else:
+                    singular = term[:-1]
+                if not term.endswith(("ss", "us", "is")):
+                    forms.append(singular)
+            labels.update(forms)
+            groups.extend(f'"{form}"' for form in forms)
+        expression = " OR ".join(groups)
+        candidate_limit = limit + 12 if identifiers and not tables_only else limit
         kind_filter = " AND json_extract(details, '$.kind') = 'table_row'" if tables_only else ""
-        return [
+        hits = [
             _matched_evidence(row_id, content, document_id, details)
             for row_id, content, document_id, details in db.execute(
                 "SELECT rowid, content, document_id, details FROM evidence "
-                f"WHERE evidence MATCH ?{kind_filter} ORDER BY bm25(evidence), rowid LIMIT ?", (expression, limit)
+                f"WHERE evidence MATCH ?{kind_filter} ORDER BY bm25(evidence), rowid LIMIT ?",
+                (expression, candidate_limit),
             )
         ]
+        if identifiers:
+            for hit in hits:
+                words = set(re.findall(r"[^\W_]+", hit["content"].casefold()))
+                if identifiers <= words and hit.get("kind") == "text":
+                    for line in hit["content"].splitlines():
+                        field, colon, value = line.partition(":")
+                        if colon and field.strip().casefold() in labels - identifiers and value.strip().endswith("."):
+                            hit["matched_field"] = line.strip()
+                            break
+            hits.sort(key=lambda hit: "matched_field" not in hit)
+        return hits[:limit]
 
 
 
@@ -537,28 +564,254 @@ def _render_table(table, rows, columns, question=None):
     return output.getvalue().removesuffix("\n")
 
 
-def prepare_context(question: str, *, limit: int = 5) -> str:
+def _fit_passage(content, question, capacity, fits=None):
+    """Select contiguous whole lines; count each matching query term once."""
+    terms = set(re.findall(r"\w+", question.casefold()))
+    lines = content.splitlines(keepends=True)
+    best = ""
+    best_score = (0, 0)
+    for start in range(len(lines)):
+        length = 0
+        found = set()
+        for end in range(start, len(lines)):
+            line = lines[end]
+            length += len(line)
+            if capacity is not None and length - (len(line) - len(line.rstrip("\r\n"))) > capacity:
+                break
+            found.update(terms.intersection(re.findall(r"\w+", line.casefold())))
+            score = (sum(map(len, found)), length)
+            if found and score > best_score:
+                candidate = "".join(lines[start:end + 1]).rstrip("\r\n")
+                if fits is None or fits(candidate):
+                    best_score = score
+                    best = candidate
+    return best
+
+
+def _points_excerpt(hit, question, notes):
+    """Render an additive marking row only when its components reconcile."""
+    unit = re.search(r"\b(marks|points)\b", question, re.I)
+    cells = hit["cells"]
+    if not unit or len(cells) < 2 or not all(hit["cell_bounds"]) or hit.get("extraction"):
+        return None
+    total = re.fullmatch(r"\(([0-9]+(?:\.[0-9]+)?)\)", cells[-1] or "")
+    description = " ".join((cells[-2] or "").split())
+    subject, sep, allocation = description.rpartition(":")
+    topic = subject.partition(":")[0]
+    if not total or not sep or not set(re.findall(r"\w+", topic.casefold())).intersection(
+            re.findall(r"\w+", question.casefold())):
+        return None
+    parts = [re.fullmatch(r"([^()]+?)\s*\(([0-9]+(?:\.[0-9]+)?)\)", term.strip())
+             for term in allocation.split("+")]
+    if len(parts) < 2 or not all(parts):
+        return None
+    if sum(Decimal(part[2]) for part in parts) != Decimal(total[1]):
+        return None
+    unit = unit[1].lower()
+    lines = [f"{hit['source']} | page {hit['page']} | table {hit['table']} | row {hit['row']}",
+             " | ".join([*(cell for cell in cells[:-2] if cell), subject]),
+             f"Row total: {total[1]} {unit}"]
+    lines.extend(f"{part[1].strip()}: {part[2]} {unit}" for part in parts)
+    lines.extend(notes)
+    return "\n".join(lines)
+
+
+def _direct_lookup(question, hits, limit):
+    """Find an explicit component score or a repeated code/description pair."""
+    query = question.casefold()
+    if re.search(r"\b(compare|combined|total|each|both|difference|why)\b", query):
+        return None
+    identifiers = re.findall(r"\b([a-z]+)(\d+)\b", query)
+    mapping = len(identifiers) == 1 and re.search(r"\b(identified by|stand for|meaning of|denote|represent)\b", query)
+    scoring = re.search(r"\bhow many (?:marks|points)\b", query)
+    value_query = re.match(r"(?:what|which) (?:is the )?([a-z]+(?: [a-z]+){0,2}) value\b", query)
+    if not mapping and not scoring and not value_query:
+        return None
+    if mapping:
+        hits = prepare(question, limit=limit + 12)
+    words = set(re.findall(r"\w+", query))
+    years = set(re.findall(r"\b(?:19|20)\d{2}\b", query))
+    matches = set()
+    for hit in hits:
+        if years and not all(year in hit["source"] or year in hit["content"] for year in years):
+            continue
+        citation = f"{hit['source']} | page {hit['page']}"
+        if mapping and hit["kind"] == "table_row" and not hit.get("extraction"):
+            prefix, number = identifiers[0]
+            cells = hit["cells"]
+            if len(cells) < 4 or len(cells) % 2 or not all(hit["cell_bounds"]):
+                continue
+            if not all(re.fullmatch(prefix + r"\d+", (c or "").casefold()) for c in cells[::2]):
+                continue
+            for code, value in zip(cells[::2], cells[1::2]):
+                if code.casefold() == prefix + number and value and value.strip():
+                    label = f"{citation} | table {hit['table']} | row {hit['row']}"
+                    matches.add(f"{label}\nThe description for {code} is {value.strip()}.")
+        elif value_query and hit.get("kind") == "text":
+            label = re.escape(value_query[1])
+            assignment = rf"\b{label}\s*(?:is\b|=|:)\s*[+−-]?[0-9]+(?:\.[0-9]+)?"
+            for line in hit["content"].splitlines():
+                if re.search(assignment, line, re.I):
+                    matches.add(f"{citation}\n{line.strip()}")
+        elif scoring and hit.get("kind") in {"text", "table_row"} and not hit.get("extraction"):
+            if hit["kind"] == "table_row":
+                # Search original cells only. FTS content can repeat another row's header.
+                lines = (line for cell, bounds in zip(hit["cells"], hit["cell_bounds"], strict=True)
+                         if cell and bounds for line in cell.splitlines())
+            else:
+                lines = hit["content"].splitlines()
+            for line in lines:
+                match = re.match(
+                    r"^\s*(?:\d+[.)]?\s*)?([^()]+?)[: ]*\((\d+(?:\.\d+)?)\s+(marks?|points?)\)",
+                    line, re.I,
+                )
+                if not match:
+                    continue
+                label, value, unit = match.groups()
+                terms = set(re.findall(r"\w{4,}", label.casefold()))
+                if len(terms & words) >= 2 and unit.casefold().rstrip("s") + "s" in words:
+                    matches.add(f"{citation}\n{label.strip()}: {value} {unit}")
+    if len(matches) == 1:
+        return matches.pop()
+    return None
+
+
+def _exam_excerpt(question, hits, number):
+    """Keep a printed score attached to one uniquely matched exam item."""
+    terms = set(re.findall(r"[^\W_]{4,}", question.casefold()))
+    terms.difference_update({"question", "marks", "many", "does", "what", "which", "exam", "with"})
+    years = set(re.findall(r"\b(?:19|20)\d{2}\b", question))
+    candidates = {}
+    for hit in hits:
+        if hit["kind"] != "text":
+            continue
+        if years and not all(year in hit["source"] or year in hit["content"] for year in years):
+            continue
+        lines = hit["content"].splitlines()
+        for index, line in enumerate(lines):
+            match = re.fullmatch(r"(.+?)\s+\(([0-9]+(?:\.[0-9]+)?)\)\s*", line)
+            if not match or re.search(r"\(\d|\+", match[1]) or len(match[2].split(".")[0]) > 3:
+                continue
+            body, score = match.groups()
+            if number and not re.match(rf"^\s*{number}\b", body):
+                continue
+            if not number and not (re.search(r"^\s*\d+\b|\b[a-z]\)", body) or
+                                   (index and re.fullmatch(r"[a-z]\)", lines[index - 1].strip()))):
+                continue
+            following = lines[index + 1].strip() if index + 1 < len(lines) else ""
+            if (not body.endswith((".", "?")) and following[:1].islower()
+                    and not re.match(r"[a-z]\)|.*\(\d", following)):
+                body += " " + following
+            overlap = terms.intersection(re.findall(r"[^\W_]+", body.casefold()))
+            if len(overlap) < (1 if number else 2):
+                continue
+            key = (hit["document_id"], hit["page"], line)
+            block = f"{hit['source']} | page {hit['page']}\n{body}\nMarks: {score}"
+            candidates[key] = max(candidates.get(key, (0, "")), (len(overlap), block))
+    if not candidates:
+        return None
+    ranked = sorted(candidates.values(), reverse=True)
+    if len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
+        return None
+    return ranked[0][1]
+
+
+def prepare_context(question: str, *, limit: int = 5, max_chars: int | None = None,
+                    max_tokens: int | None = None, count_tokens=None) -> str:
     """Render ranked local evidence with one excerpt per retrieved table."""
+    if max_chars is not None and (type(max_chars) is not int or max_chars < 0):
+        raise ValueError("max_chars must be a nonnegative integer")
+    if max_tokens is not None:
+        if type(max_tokens) is not int or max_tokens < 0:
+            raise ValueError("max_tokens must be a nonnegative integer")
+        if not callable(count_tokens):
+            raise ValueError("max_tokens requires a token-counting callable")
+
+    def fits_tokens(block):
+        if max_tokens is None:
+            return True
+        count = count_tokens("\n\n".join([*blocks, block]))
+        if type(count) is not int or count < 0:
+            raise ValueError("count_tokens must return a nonnegative integer")
+        return count <= max_tokens
+
     whole_table = re.search(
         r"\b(highest|lowest|largest|smallest|greatest|least|maximum|minimum|max|min|"
         r"top|bottom|rank|ranking|average|mean|median|sum|total|count)\b|\bhow many\b",
         question, re.IGNORECASE,
     )
+    blocks = []
     hits = prepare(question, limit=limit)
+    if hits and (max_chars is not None or max_tokens is not None):
+        direct = _direct_lookup(question, hits, limit)
+        if direct and (max_chars is None or len(direct) <= max_chars) and fits_tokens(direct):
+            return direct
+    if hits and hits[0].get("kind") == "text" and (max_chars is not None or max_tokens is not None):
+        numbered = re.search(r"\bquestion\s+(\d+)\b", question, re.I)
+        asks_marks = re.search(r"\bhow many marks\b", question, re.I)
+        if (numbered or asks_marks) and not re.search(r"\b(?:compare|combined|total|each|both)\b", question, re.I):
+            candidates = prepare(question, limit=limit + 8) if numbered else hits
+            excerpt = _exam_excerpt(question, candidates, numbered[1] if numbered else None)
+            if excerpt and (max_chars is None or len(excerpt) <= max_chars) and fits_tokens(excerpt):
+                return excerpt
     if whole_table and hits and not any("table_id" in hit for hit in hits):
         hits.extend(_ranked_hits(question, 1, tables_only=True))
+    focus_field = False
+    if hits and "matched_field" in hits[0] and (max_chars is not None or max_tokens is not None):
+        # Limit single-field lookups to their matches when the request names only
+        # that field and its source. Keep broader context for additional qualifiers.
+        hit = hits[0]
+        field = hit["matched_field"].partition(":")[0].strip().casefold()
+        scope = set(re.findall(r"[^\W_]+", Path(hit["source"]).stem.casefold()))
+        scope.update(word for word in re.findall(r"\w+", hit["content"].casefold())
+                     if re.search("[a-z]", word) and re.search(r"\d", word))
+        scope.update({field, field + "s", "which", "what", "the", "is", "are", "for", "of",
+                      "in", "topics", "two", "one"})
+        if set(re.findall(r"[^\W_]+", question.casefold())) <= scope:
+            focus_field = True
+            hits = [item for item in hits if "matched_field" in item]
     rows = {}
     for hit in hits:
         if "table_id" in hit:
             rows.setdefault(hit["table_id"], []).append(hit["row"])
 
-    blocks = []
+    partial_tables = {}
+    remaining = max_chars
     for hit in hits:
+        available = None if remaining is None else remaining - (2 if blocks else 0)
+        if available is not None and available <= 0:
+            break
         table_id = hit.get("table_id")
         if table_id is None:
-            blocks.append(f"{hit['source']} | page {hit['page']}\n{hit['content']}")
+            citation = f"{hit['source']} | page {hit['page']}\n"
+            content = hit["content"]
+            if focus_field:
+                content = hit["matched_field"]
+            if (available is not None and len(citation) + len(content) > available) or not fits_tokens(citation + content):
+                capacity = None if available is None else available - len(citation)
+                fits = None if max_tokens is None else lambda passage: fits_tokens(citation + passage)
+                content = _fit_passage(content, question, capacity, fits)
+                if not content:
+                    continue
+            block = citation + content
+        elif table_id in partial_tables:
+            block = _points_excerpt(hit, question, partial_tables[table_id])
+            if block is None:
+                continue
         elif table_id in rows:
             matched_rows = rows.pop(table_id)
-            blocks.append(_render_table(get_table(table_id), None if whole_table else matched_rows,
-                                        None, question if whole_table else None))
+            table = get_table(table_id)
+            block = _render_table(table, None if whole_table else matched_rows,
+                                  None, question if whole_table else None)
+            if (available is not None and len(block) > available) or not fits_tokens(block):
+                partial_tables[table_id] = table["page_notes"]
+                block = _points_excerpt(hit, question, table["page_notes"])
+                if block is None:
+                    continue
+        else:
+            continue
+        if (available is None or len(block) <= available) and fits_tokens(block):
+            blocks.append(block)
+            if remaining is not None:
+                remaining = available - len(block)
     return "\n\n".join(blocks)
